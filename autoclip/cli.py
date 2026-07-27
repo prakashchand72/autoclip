@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from math import gcd
 from pathlib import Path
@@ -15,17 +16,20 @@ from .config import FFPROBE, LAYOUTS, load_config, resolve_layout
 MAIN_HELP = """\
 Turn a long video into captioned vertical clips for Reels / TikTok / Shorts.
 
-[bold]Typical use[/bold] — one shot:
+[bold]New video — one command:[/bold]
 
-  autoclip run lecture.mp4 -n 10 --watermark logo.png
+  autoclip run myvideo.mp4
 
-[bold]Or two phases[/bold], so you can hand-edit the picks before rendering:
+[bold]Or review the picks first:[/bold]
 
-  autoclip analyze lecture.mp4 -n 10     # -> work/clips.json
-  autoclip show                          # review what it chose
-  autoclip render lecture.mp4            # render the survivors
+  autoclip analyze myvideo.mp4      # pick moments
+  autoclip show myvideo.mp4 -v      # see what it chose, and why
+  autoclip render myvideo.mp4       # render them
 
-work/clips.json is the seam — edit timestamps in it and re-run render.
+Clips land in clips/<video-name>/. Scratch files go in work/<video-name>/,
+one folder per video, so transcripts never get crossed.
+
+work/<video-name>/clips.json is the seam — edit timestamps in it, re-run render.
 """
 
 app = typer.Typer(
@@ -45,6 +49,36 @@ def probe_size(video: Path) -> tuple[int, int]:
         capture_output=True, text=True, check=True,
     ).stdout.strip().split("x")
     return int(out[0]), int(out[1])
+
+
+def _slug(name: str) -> str:
+    return re.sub(r"[^\w.-]+", "_", name).strip("_")[:60] or "video"
+
+
+def _paths(video: Path, workdir: Path | None, out: Path | None) -> tuple[Path, Path]:
+    """Default to a per-video workdir and output dir, derived from the filename.
+
+    Sharing one workdir across videos is the easy footgun: the transcript would
+    be reused for the wrong file. Deriving it removes the choice.
+    """
+    stem = _slug(video.stem)
+    return (workdir or Path("work") / stem, out or Path("clips") / stem)
+
+
+def _fingerprint(video: Path) -> dict:
+    st = video.stat()
+    return {"source": str(video.resolve()), "size": st.st_size}
+
+
+def _transcript_is_stale(workdir: Path, video: Path) -> bool:
+    """True if the cached transcript came from a different file."""
+    marker = workdir / "source.json"
+    if not marker.exists():
+        return True
+    try:
+        return json.loads(marker.read_text()) != _fingerprint(video)
+    except Exception:
+        return True
 
 
 def _nest(**kw) -> dict:
@@ -81,8 +115,12 @@ def _analyze_core(video: Path, workdir: Path, cfg: dict,
                   prompt: str | None, reuse: bool) -> list[select.Clip]:
     workdir.mkdir(parents=True, exist_ok=True)
     tpath = workdir / "transcript.json"
+    stale = _transcript_is_stale(workdir, video)
 
-    if reuse and tpath.exists():
+    if stale and tpath.exists():
+        typer.echo("transcript is from a different video — re-transcribing")
+
+    if reuse and tpath.exists() and not stale:
         typer.echo(f"reusing transcript {tpath}")
         segs = transcribe.load(tpath)
     else:
@@ -94,6 +132,7 @@ def _analyze_core(video: Path, workdir: Path, cfg: dict,
         segs = transcribe.transcribe(wav, cfg["whisper"]["model"],
                                      cfg["whisper"]["language"])
         transcribe.save(segs, tpath)
+        (workdir / "source.json").write_text(json.dumps(_fingerprint(video), indent=1))
 
     c = cfg["clips"]
     typer.echo("asking claude to pick moments ...")
@@ -149,7 +188,7 @@ def _render_core(video: Path, workdir: Path, out: Path, cfg: dict,
 @app.command()
 def analyze(
     video: Path = typer.Argument(..., exists=True, help="the long source video"),
-    workdir: Path = typer.Option("work", "--work", help="where transcript.json / clips.json live"),
+    workdir: Path = typer.Option(None, "--work", help="scratch dir [default: work/<video-name>]"),
     config: Path = typer.Option("autoclip.yaml", "--config", "-c", help="config file"),
     template: str = typer.Option(None, "--template", "-t", help="load templates/<name>.yaml"),
     count: int = typer.Option(None, "--count", "-n", help="max clips — a ceiling, not a quota"),
@@ -165,14 +204,15 @@ def analyze(
     cfg = load_config(config, template, _nest(
         count=count, min_d=min_d, max_d=max_d, min_score=min_score,
         model=model, language=language))
+    workdir, _ = _paths(video, workdir, None)
     _analyze_core(video, workdir, cfg, prompt, reuse)
 
 
 @app.command("render")
 def render_cmd(
     video: Path = typer.Argument(..., exists=True, help="the same source video"),
-    workdir: Path = typer.Option("work", "--work", help="where clips.json lives"),
-    out: Path = typer.Option("clips", "--out", "-o", help="output directory"),
+    workdir: Path = typer.Option(None, "--work", help="scratch dir [default: work/<video-name>]"),
+    out: Path = typer.Option(None, "--out", "-o", help="output dir [default: clips/<video-name>]"),
     config: Path = typer.Option("autoclip.yaml", "--config", "-c", help="config file"),
     template: str = typer.Option(None, "--template", "-t", help="load templates/<name>.yaml"),
     layout: str = typer.Option(None, "--layout", "-l", help=LAYOUT_HELP),
@@ -195,6 +235,7 @@ def render_cmd(
         layout=layout, watermark=watermark, wm_pos=wm_pos, wm_scale=wm_scale,
         fit=fit, blur=blur, captions_on=captions_on, font_size=font_size,
         cap_pos=cap_pos, words=words, crf=crf, encoder=encoder, fps=fps))
+    workdir, out = _paths(video, workdir, out)
     layouts = [x.strip() for x in (layout or cfg["layout"]).split(",") if x.strip()]
     _render_core(video, workdir, out, cfg, layouts, limit)
 
@@ -202,8 +243,8 @@ def render_cmd(
 @app.command()
 def run(
     video: Path = typer.Argument(..., exists=True, help="the long source video"),
-    workdir: Path = typer.Option("work", "--work", help="scratch dir for transcript/clips"),
-    out: Path = typer.Option("clips", "--out", "-o", help="output directory"),
+    workdir: Path = typer.Option(None, "--work", help="scratch dir [default: work/<video-name>]"),
+    out: Path = typer.Option(None, "--out", "-o", help="output dir [default: clips/<video-name>]"),
     config: Path = typer.Option("autoclip.yaml", "--config", "-c", help="config file"),
     template: str = typer.Option(None, "--template", "-t", help="load templates/<name>.yaml"),
     layout: str = typer.Option(None, "--layout", "-l", help=LAYOUT_HELP),
@@ -223,6 +264,7 @@ def run(
     cfg = load_config(config, template, _nest(
         layout=layout, count=count, min_d=min_d, max_d=max_d, min_score=min_score,
         model=model, watermark=watermark, fit=fit, captions_on=captions_on, crf=crf))
+    workdir, out = _paths(video, workdir, out)
     _analyze_core(video, workdir, cfg, prompt, reuse)
     layouts = [x.strip() for x in (layout or cfg["layout"]).split(",") if x.strip()]
     _render_core(video, workdir, out, cfg, layouts, None)
@@ -230,10 +272,17 @@ def run(
 
 @app.command()
 def show(
-    workdir: Path = typer.Option("work", "--work", help="where clips.json lives"),
+    video: Path = typer.Argument(None, help="the video whose picks you want to see"),
+    workdir: Path = typer.Option(None, "--work", help="scratch dir [default: work/<video-name>]"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="also print why each was picked"),
 ):
-    """Print the clips currently selected in work/clips.json."""
+    """Print the clips selected for a video."""
+    if workdir is None:
+        if video is None:
+            typer.echo("which video?  e.g.  autoclip show myvideo.mp4")
+            raise typer.Exit(1)
+        workdir, _ = _paths(video, None, None)
+
     path = workdir / "clips.json"
     if not path.exists():
         typer.echo(f"no clips yet — run 'autoclip analyze' first ({path} missing)")

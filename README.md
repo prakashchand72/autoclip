@@ -6,18 +6,29 @@ reframed, watermarked. Runs entirely locally except clip selection, which uses t
 
 ## Usage
 
-```bash
-# one shot
-.venv/bin/python -m autoclip.cli run work/source.mp4 -n 10
+New video, one command:
 
-# or in two phases, so you can hand-edit the picks
-.venv/bin/python -m autoclip.cli analyze work/source.mp4 -n 10
-.venv/bin/python -m autoclip.cli show                    # review
-$EDITOR work/clips.json                                  # nudge timestamps
-.venv/bin/python -m autoclip.cli render work/source.mp4 --out clips
+```bash
+autoclip run myvideo.mp4
 ```
 
-`work/clips.json` is the seam between the two phases — it's the editing surface.
+Or review the picks before spending time on rendering:
+
+```bash
+autoclip analyze myvideo.mp4       # pick moments
+autoclip show myvideo.mp4 -v       # see what it chose, and why
+$EDITOR work/myvideo/clips.json    # optional: nudge timestamps, drop a clip
+autoclip render myvideo.mp4        # render them
+```
+
+Clips land in `clips/<video-name>/`. Scratch files go in `work/<video-name>/`.
+
+Paths are derived from the filename, so **one folder per video automatically** — you
+can't accidentally reuse another video's transcript. If a workdir's cached transcript
+came from a different file, it's detected and redone rather than silently misused.
+
+`work/<video-name>/clips.json` is the seam between the phases — the editing surface.
+Re-rendering from it never calls Claude, so tweaking the look is free.
 
 ### Discovering options
 
