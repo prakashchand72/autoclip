@@ -1,0 +1,43 @@
+# --- media: never commit source video, intermediates, or rendered clips ---
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.wav
+*.m4a
+*.mp3
+
+work/
+clips/
+out/
+
+# Transcripts and clip picks are derived from whatever video you fed in —
+# keep them local, they're both large and not yours to redistribute.
+*transcript.json
+*clips.json
+*.ass
+
+# --- generated font instance (regenerate with scripts/make_font.py) ---
+assets/fonts/*.ttf
+assets/fonts/*.otf
+
+# --- python ---
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# --- local config overrides ---
+autoclip.local.yaml
+templates/*.local.yaml
+
+# --- os / editor ---
+.DS_Store
+.idea/
+.vscode/
+*.swp

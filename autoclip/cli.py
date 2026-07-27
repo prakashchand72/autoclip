@@ -1,0 +1,321 @@
+"""autoclip — turn long videos into captioned short-form clips."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from math import gcd
+from pathlib import Path
+
+import typer
+
+from . import captions, render, select, transcribe
+from .config import FFPROBE, LAYOUTS, load_config, resolve_layout
+
+MAIN_HELP = """\
+Turn a long video into captioned vertical clips for Reels / TikTok / Shorts.
+
+[bold]Typical use[/bold] — one shot:
+
+  autoclip run lecture.mp4 -n 10 --watermark logo.png
+
+[bold]Or two phases[/bold], so you can hand-edit the picks before rendering:
+
+  autoclip analyze lecture.mp4 -n 10     # -> work/clips.json
+  autoclip show                          # review what it chose
+  autoclip render lecture.mp4            # render the survivors
+
+work/clips.json is the seam — edit timestamps in it and re-run render.
+"""
+
+app = typer.Typer(
+    add_completion=False,
+    rich_markup_mode="rich",
+    help=MAIN_HELP,
+    no_args_is_help=True,
+)
+
+LAYOUT_HELP = f"{' | '.join(LAYOUTS)} | WxH. Comma-separate for several."
+
+
+def probe_size(video: Path) -> tuple[int, int]:
+    out = subprocess.run(
+        [FFPROBE, "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", str(video)],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip().split("x")
+    return int(out[0]), int(out[1])
+
+
+def _nest(**kw) -> dict:
+    """Flat CLI flags -> nested config shape, dropping anything unset."""
+    o: dict = {"clips": {}, "watermark": {}, "whisper": {},
+               "output": {}, "captions": {}, "background": {}}
+
+    if kw.get("layout") is not None:      o["layout"] = kw["layout"]
+    if kw.get("count") is not None:       o["clips"]["count"] = kw["count"]
+    if kw.get("min_d") is not None:       o["clips"]["min_duration"] = kw["min_d"]
+    if kw.get("max_d") is not None:       o["clips"]["max_duration"] = kw["max_d"]
+    if kw.get("min_score") is not None:   o["clips"]["min_score"] = kw["min_score"]
+    if kw.get("model") is not None:       o["whisper"]["model"] = kw["model"]
+    if kw.get("language") is not None:    o["whisper"]["language"] = kw["language"]
+    if kw.get("watermark") is not None:   o["watermark"]["path"] = str(kw["watermark"])
+    if kw.get("wm_pos") is not None:      o["watermark"]["position"] = kw["wm_pos"]
+    if kw.get("wm_scale") is not None:    o["watermark"]["scale"] = kw["wm_scale"]
+    if kw.get("fit") is not None:         o["background"]["fit"] = kw["fit"]
+    if kw.get("blur") is not None:        o["background"]["strength"] = kw["blur"]
+    if kw.get("crf") is not None:         o["output"]["crf"] = kw["crf"]
+    if kw.get("encoder") is not None:     o["output"]["encoder"] = kw["encoder"]
+    if kw.get("fps") is not None:         o["output"]["fps"] = kw["fps"]
+    if kw.get("captions_on") is False:    o["captions"]["enabled"] = False
+    if kw.get("font_size") is not None:   o["captions"]["size"] = kw["font_size"]
+    if kw.get("cap_pos") is not None:     o["captions"]["position"] = kw["cap_pos"]
+    if kw.get("words") is not None:       o["captions"]["words_per_line"] = kw["words"]
+
+    return {k: v for k, v in o.items() if v not in ({}, None)}
+
+
+# --------------------------------------------------------------------------- core
+
+def _analyze_core(video: Path, workdir: Path, cfg: dict,
+                  prompt: str | None, reuse: bool) -> list[select.Clip]:
+    workdir.mkdir(parents=True, exist_ok=True)
+    tpath = workdir / "transcript.json"
+
+    if reuse and tpath.exists():
+        typer.echo(f"reusing transcript {tpath}")
+        segs = transcribe.load(tpath)
+    else:
+        wav = workdir / "audio.wav"
+        if not wav.exists():
+            typer.echo("extracting audio ...")
+            transcribe.extract_audio(video, wav)
+        typer.echo(f"transcribing ({cfg['whisper']['model']}, CPU) ...")
+        segs = transcribe.transcribe(wav, cfg["whisper"]["model"],
+                                     cfg["whisper"]["language"])
+        transcribe.save(segs, tpath)
+
+    c = cfg["clips"]
+    typer.echo("asking claude to pick moments ...")
+    raw = select.ask_claude(segs, c["count"], c["min_duration"],
+                            c["max_duration"], prompt)
+    clips = select.refine(raw, segs, cfg)
+    select.save(clips, workdir / "clips.json")
+
+    typer.echo(f"\n{len(clips)} clips kept (from {len(raw)} candidates):")
+    for i, cl in enumerate(clips, 1):
+        typer.echo(f"  {i:2d}. [{cl.start:7.1f}->{cl.end:7.1f}] {cl.duration:5.1f}s "
+                   f"score={cl.score:.0f}  {cl.title}")
+    typer.echo(f"\n-> {workdir/'clips.json'}   (hand-edit timestamps if you like)")
+    return clips
+
+
+def _render_core(video: Path, workdir: Path, out: Path, cfg: dict,
+                 layouts: list[str], limit: int | None) -> None:
+    clips = select.load(workdir / "clips.json")
+    segs = transcribe.load(workdir / "transcript.json")
+    words = transcribe.flatten_words(segs)
+    src_size = probe_size(video)
+
+    if limit:
+        clips = clips[:limit]
+    if not clips:
+        typer.echo("nothing to render — clips.json is empty")
+        raise typer.Exit(1)
+
+    typer.echo(f"rendering {len(clips)} clips x {len(layouts)} layout(s) "
+               f"= {len(clips)*len(layouts)}")
+
+    for lay in layouts:
+        w, h = resolve_layout(lay)
+        dest = out / lay if len(layouts) > 1 else out
+        for i, cl in enumerate(clips, 1):
+            name = cfg["output"]["naming"].format(
+                index=i, slug=cl.slug(), score=int(cl.score))
+            ass_path = None
+            if cfg["captions"]["enabled"]:
+                ass = captions.build_ass(words, cl.start, cl.end, w, h, cfg)
+                ass_path = captions.write_ass(workdir / f"{name}_{lay}.ass", ass)
+
+            typer.echo(f"  [{lay}] {i}/{len(clips)} {cl.duration:.0f}s  {cl.title[:45]}")
+            render.render_clip(video, cl.start, cl.end, dest / f"{name}.mp4",
+                               cfg, src_size, ass_path, lay)
+
+    typer.echo(f"\ndone -> {out}/")
+
+
+# ----------------------------------------------------------------------- commands
+
+@app.command()
+def analyze(
+    video: Path = typer.Argument(..., exists=True, help="the long source video"),
+    workdir: Path = typer.Option("work", "--work", help="where transcript.json / clips.json live"),
+    config: Path = typer.Option("autoclip.yaml", "--config", "-c", help="config file"),
+    template: str = typer.Option(None, "--template", "-t", help="load templates/<name>.yaml"),
+    count: int = typer.Option(None, "--count", "-n", help="max clips — a ceiling, not a quota"),
+    min_d: int = typer.Option(None, "--min", help="minimum clip length, seconds"),
+    max_d: int = typer.Option(None, "--max", help="maximum clip length, seconds"),
+    min_score: float = typer.Option(None, "--min-score", help="drop clips scored below this (1-10)"),
+    model: str = typer.Option(None, "--model", help="whisper: tiny|base|small|medium|large-v3"),
+    language: str = typer.Option(None, "--language", help="force language, e.g. 'en'. Default: autodetect"),
+    prompt: str = typer.Option(None, "--prompt", "-p", help="steer selection, e.g. 'only the funny bits'"),
+    reuse: bool = typer.Option(True, "--reuse/--fresh", help="reuse an existing transcript, or redo it"),
+):
+    """Transcribe, then pick clip-worthy moments -> work/clips.json"""
+    cfg = load_config(config, template, _nest(
+        count=count, min_d=min_d, max_d=max_d, min_score=min_score,
+        model=model, language=language))
+    _analyze_core(video, workdir, cfg, prompt, reuse)
+
+
+@app.command("render")
+def render_cmd(
+    video: Path = typer.Argument(..., exists=True, help="the same source video"),
+    workdir: Path = typer.Option("work", "--work", help="where clips.json lives"),
+    out: Path = typer.Option("clips", "--out", "-o", help="output directory"),
+    config: Path = typer.Option("autoclip.yaml", "--config", "-c", help="config file"),
+    template: str = typer.Option(None, "--template", "-t", help="load templates/<name>.yaml"),
+    layout: str = typer.Option(None, "--layout", "-l", help=LAYOUT_HELP),
+    watermark: Path = typer.Option(None, "--watermark", "-w", exists=True, help="PNG overlay"),
+    wm_pos: str = typer.Option(None, "--wm-pos", help="top-left|top-center|top-right|center|bottom-*"),
+    wm_scale: float = typer.Option(None, "--wm-scale", help="watermark width as fraction of frame, e.g. 0.12"),
+    fit: str = typer.Option(None, "--fit", help="auto|cover (crop to fill)|contain (fit + blurred bars)"),
+    blur: int = typer.Option(None, "--blur", help="background blur strength"),
+    captions_on: bool = typer.Option(True, "--captions/--no-captions", help="burn in captions"),
+    font_size: int = typer.Option(None, "--font-size", help="caption size in px"),
+    cap_pos: float = typer.Option(None, "--cap-pos", help="caption height, 0=top 1=bottom (default 0.72)"),
+    words: int = typer.Option(None, "--words", help="max words per caption line"),
+    crf: int = typer.Option(None, "--crf", help="quality: lower=bigger. 20 near-lossless, 23 default, 28 small"),
+    encoder: str = typer.Option(None, "--encoder", help="libx264 or h264_videotoolbox (hardware, faster)"),
+    fps: int = typer.Option(None, "--fps", help="output frame rate"),
+    limit: int = typer.Option(None, "--limit", help="render only the first N clips"),
+):
+    """Render work/clips.json into finished videos."""
+    cfg = load_config(config, template, _nest(
+        layout=layout, watermark=watermark, wm_pos=wm_pos, wm_scale=wm_scale,
+        fit=fit, blur=blur, captions_on=captions_on, font_size=font_size,
+        cap_pos=cap_pos, words=words, crf=crf, encoder=encoder, fps=fps))
+    layouts = [x.strip() for x in (layout or cfg["layout"]).split(",") if x.strip()]
+    _render_core(video, workdir, out, cfg, layouts, limit)
+
+
+@app.command()
+def run(
+    video: Path = typer.Argument(..., exists=True, help="the long source video"),
+    workdir: Path = typer.Option("work", "--work", help="scratch dir for transcript/clips"),
+    out: Path = typer.Option("clips", "--out", "-o", help="output directory"),
+    config: Path = typer.Option("autoclip.yaml", "--config", "-c", help="config file"),
+    template: str = typer.Option(None, "--template", "-t", help="load templates/<name>.yaml"),
+    layout: str = typer.Option(None, "--layout", "-l", help=LAYOUT_HELP),
+    count: int = typer.Option(None, "--count", "-n", help="max clips — a ceiling, not a quota"),
+    min_d: int = typer.Option(None, "--min", help="minimum clip length, seconds"),
+    max_d: int = typer.Option(None, "--max", help="maximum clip length, seconds"),
+    min_score: float = typer.Option(None, "--min-score", help="drop clips scored below this (1-10)"),
+    model: str = typer.Option(None, "--model", help="whisper: tiny|base|small|medium|large-v3"),
+    watermark: Path = typer.Option(None, "--watermark", "-w", exists=True, help="PNG overlay"),
+    fit: str = typer.Option(None, "--fit", help="auto|cover|contain"),
+    captions_on: bool = typer.Option(True, "--captions/--no-captions", help="burn in captions"),
+    crf: int = typer.Option(None, "--crf", help="quality: lower=bigger, 23 default"),
+    prompt: str = typer.Option(None, "--prompt", "-p", help="steer selection"),
+    reuse: bool = typer.Option(True, "--reuse/--fresh", help="reuse an existing transcript"),
+):
+    """analyze + render in one go."""
+    cfg = load_config(config, template, _nest(
+        layout=layout, count=count, min_d=min_d, max_d=max_d, min_score=min_score,
+        model=model, watermark=watermark, fit=fit, captions_on=captions_on, crf=crf))
+    _analyze_core(video, workdir, cfg, prompt, reuse)
+    layouts = [x.strip() for x in (layout or cfg["layout"]).split(",") if x.strip()]
+    _render_core(video, workdir, out, cfg, layouts, None)
+
+
+@app.command()
+def show(
+    workdir: Path = typer.Option("work", "--work", help="where clips.json lives"),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="also print why each was picked"),
+):
+    """Print the clips currently selected in work/clips.json."""
+    path = workdir / "clips.json"
+    if not path.exists():
+        typer.echo(f"no clips yet — run 'autoclip analyze' first ({path} missing)")
+        raise typer.Exit(1)
+    for i, d in enumerate(json.loads(path.read_text()), 1):
+        typer.echo(f"{i:2d}. [{d['start']:7.1f}->{d['end']:7.1f}] {d['duration']:5.1f}s "
+                   f"score={d['score']:.0f}  {d['title']}")
+        if verbose and d.get("reason"):
+            typer.echo(f"      {d['reason']}")
+
+
+@app.command()
+def layouts():
+    """List the built-in layout presets."""
+    for name, (w, h) in LAYOUTS.items():
+        g = gcd(w, h)
+        typer.echo(f"  {name:<10} {w}x{h}   ({w//g}:{h//g})")
+    typer.echo("\n  any custom size also works, e.g. --layout 1080x1620")
+
+
+# Examples live here rather than in typer's `epilog`, which rich reflows into
+# an unreadable blob. Printing them ourselves keeps the line breaks.
+EXAMPLES: dict[str, list[tuple[str, str]]] = {
+    "run": [
+        ("the usual — analyze and render in one go",
+         "autoclip run lecture.mp4 -n 10"),
+        ("branded, square, punchy",
+         "autoclip run ep12.mp4 --template myshow --layout square --max 40"),
+        ("no captions, hardware encoder, quick preview",
+         "autoclip run talk.mp4 -n 3 --no-captions --encoder h264_videotoolbox"),
+    ],
+    "analyze": [
+        ("10 clips at the default 20-60s",
+         "autoclip analyze talk.mp4 -n 10"),
+        ("short and punchy only, and be picky about quality",
+         "autoclip analyze talk.mp4 --min 15 --max 30 --min-score 8"),
+        ("steer what it looks for",
+         'autoclip analyze podcast.mp4 --prompt "only the parts about pricing"'),
+        ("better accuracy on messy audio (slower)",
+         "autoclip analyze talk.mp4 --model medium --fresh"),
+    ],
+    "render": [
+        ("render everything in work/clips.json",
+         "autoclip render talk.mp4"),
+        ("vertical AND square in one pass (transcript is reused)",
+         "autoclip render talk.mp4 --layout vertical,square"),
+        ("watermark, bottom-right, a bit smaller",
+         "autoclip render talk.mp4 -w logo.png --wm-pos bottom-right --wm-scale 0.10"),
+        ("crop in instead of blurred bars — good for talking heads",
+         "autoclip render talk.mp4 --fit cover"),
+        ("preview one clip while tuning the caption look",
+         "autoclip render talk.mp4 --limit 1 --font-size 96 --cap-pos 0.8"),
+        ("smaller files",
+         "autoclip render talk.mp4 --crf 28"),
+    ],
+    "batch": [
+        ("every video in a folder, each with its own workdir",
+         'for f in raw/*.mp4; do\n'
+         '    name=$(basename "$f" .mp4)\n'
+         '    autoclip run "$f" --work "work/$name" --out "clips/$name"\n'
+         'done'),
+    ],
+}
+
+
+@app.command()
+def examples(
+    topic: str = typer.Argument(None, help="run | analyze | render | batch. Omit for all."),
+):
+    """Show worked examples for a command."""
+    if topic and topic not in EXAMPLES:
+        typer.echo(f"no examples for {topic!r}. try: {' | '.join(EXAMPLES)}")
+        raise typer.Exit(1)
+
+    for name in ([topic] if topic else EXAMPLES):
+        typer.secho(f"\n{name}", fg=typer.colors.CYAN, bold=True)
+        for comment, cmd in EXAMPLES[name]:
+            typer.secho(f"  # {comment}", fg=typer.colors.BRIGHT_BLACK)
+            for line in cmd.split("\n"):
+                typer.echo(f"  {line}")
+            typer.echo()
+
+
+if __name__ == "__main__":
+    app()

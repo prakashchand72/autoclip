@@ -1,0 +1,121 @@
+"""Layered config: built-in defaults < autoclip.yaml < --template < CLI flags."""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+FFMPEG = "/opt/homebrew/opt/ffmpeg@7/bin/ffmpeg"
+FFPROBE = "/opt/homebrew/opt/ffmpeg@7/bin/ffprobe"
+
+# Homebrew's ffmpeg 8 formula dropped libass/freetype, so captions silently
+# vanish if we resolve `ffmpeg` from PATH. Pin the keg-only 7.x explicitly.
+
+LAYOUTS: dict[str, tuple[int, int]] = {
+    "vertical": (1080, 1920),   # Reels / TikTok / Shorts
+    "portrait": (1080, 1350),   # IG feed
+    "square": (1080, 1080),
+    "landscape": (1920, 1080),
+}
+
+DEFAULTS: dict[str, Any] = {
+    "layout": "vertical",
+    "clips": {
+        "count": 10,
+        "min_duration": 20,
+        "max_duration": 60,
+        "min_score": 6,
+    },
+    "whisper": {
+        "model": "small",
+        "language": None,
+    },
+    "watermark": {
+        "path": None,
+        "position": "top-right",
+        "scale": 0.12,      # fraction of frame width
+        "opacity": 0.85,
+        "margin": 40,
+    },
+    "captions": {
+        "enabled": True,
+        "font": "Montserrat ExtraBold",
+        "fontsdir": "assets/fonts",
+        "size": 84,
+        "color": "#FFFFFF",
+        "highlight": "#FFE600",
+        "outline_color": "#000000",
+        "outline": 6,
+        "shadow": 3,
+        "position": 0.72,       # 0 = top, 1 = bottom
+        "words_per_line": 4,
+        "uppercase": True,
+    },
+    "background": {
+        "mode": "blur",         # blur | color | none
+        "strength": 40,
+        "color": "#000000",
+    },
+    "output": {
+        "fps": 30,
+        "crf": 23,
+        "preset": "fast",
+        "encoder": "libx264",   # or h264_videotoolbox for hardware
+        "naming": "{index:02d}_{slug}",
+    },
+}
+
+
+def _deep_merge(base: dict, over: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in over.items():
+        if v is None:
+            continue
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_config(
+    project_file: Path | None = None,
+    template: str | None = None,
+    overrides: dict | None = None,
+) -> dict:
+    cfg = copy.deepcopy(DEFAULTS)
+
+    if project_file and project_file.exists():
+        cfg = _deep_merge(cfg, yaml.safe_load(project_file.read_text()) or {})
+
+    if template and template != "default":
+        tpath = Path("templates") / f"{template}.yaml"
+        if not tpath.exists():
+            raise FileNotFoundError(f"template not found: {tpath}")
+        cfg = _deep_merge(cfg, yaml.safe_load(tpath.read_text()) or {})
+
+    if overrides:
+        cfg = _deep_merge(cfg, overrides)
+
+    return cfg
+
+
+def resolve_layout(name: str) -> tuple[int, int]:
+    """'vertical' | 'square' | ... | raw '1080x1620' -> (w, h)."""
+    key = name.strip().lower()
+    if key in LAYOUTS:
+        return LAYOUTS[key]
+    if "x" in key:
+        w, h = key.split("x", 1)
+        return int(w), int(h)
+    raise ValueError(f"unknown layout {name!r}; use one of {list(LAYOUTS)} or WxH")
+
+
+def hex_to_ass(hex_color: str, alpha: int = 0) -> str:
+    """#RRGGBB -> ASS &HAABBGGRR (ASS is BGR, and alpha is inverted)."""
+    h = hex_color.lstrip("#")
+    r, g, b = h[0:2], h[2:4], h[4:6]
+    return f"&H{alpha:02X}{b}{g}{r}".upper()

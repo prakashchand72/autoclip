@@ -1,0 +1,21 @@
+[project]
+name = "autoclip"
+version = "0.1.0"
+description = "Turn long videos into captioned short-form clips"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "faster-whisper>=1.2",
+    "typer>=0.12",
+    "pyyaml>=6.0",
+    "fonttools>=4.50",
+]
+
+[project.scripts]
+autoclip = "autoclip.cli:app"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["autoclip"]

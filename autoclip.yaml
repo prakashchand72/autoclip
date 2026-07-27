@@ -1,0 +1,48 @@
+# autoclip project config. CLI flags override anything here.
+# Layouts: vertical (1080x1920) | portrait (1080x1350) | square | landscape | WxH
+
+layout: vertical
+
+clips:
+  count: 10
+  min_duration: 20
+  max_duration: 60
+  min_score: 6
+
+whisper:
+  model: small          # tiny | base | small | medium | large-v3
+  language: null        # null = autodetect
+
+watermark:
+  path: null            # e.g. assets/logo.png
+  position: top-right   # top-left|top-center|top-right|center|bottom-*
+  scale: 0.12           # fraction of frame width
+  opacity: 0.85
+  margin: 40
+
+captions:
+  enabled: true
+  font: Montserrat ExtraBold
+  fontsdir: assets/fonts
+  size: 84
+  color: "#FFFFFF"
+  highlight: "#FFE600"  # colour of the word currently spoken
+  outline_color: "#000000"
+  outline: 6
+  shadow: 3
+  position: 0.72        # 0 = top of frame, 1 = bottom
+  words_per_line: 4
+  uppercase: true
+
+background:
+  mode: blur            # blur | color | none
+  fit: auto             # auto | cover (crop to fill) | contain (fit + fill)
+  strength: 40
+  color: "#000000"
+
+output:
+  fps: 30
+  crf: 23             # 20 = near-lossless/large, 23 = same look on a phone at ~half size
+  preset: fast
+  encoder: libx264      # h264_videotoolbox for hardware encoding
+  naming: "{index:02d}_{slug}"
