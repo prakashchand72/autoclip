@@ -11,6 +11,20 @@ import yaml
 FFMPEG = "/opt/homebrew/opt/ffmpeg@7/bin/ffmpeg"
 FFPROBE = "/opt/homebrew/opt/ffmpeg@7/bin/ffprobe"
 
+# autoclip is installed on PATH and gets run from arbitrary directories, so
+# bundled assets (the caption font, templates, the default config) can't be
+# looked up relative to cwd alone — they live next to the package.
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def find_path(p: str | Path) -> Path:
+    """Resolve `p` against cwd first, then the project root."""
+    path = Path(p)
+    if path.is_absolute() or path.exists():
+        return path
+    bundled = PROJECT_ROOT / path
+    return bundled if bundled.exists() else path
+
 # Homebrew's ffmpeg 8 formula dropped libass/freetype, so captions silently
 # vanish if we resolve `ffmpeg` from PATH. Pin the keg-only 7.x explicitly.
 
@@ -88,17 +102,26 @@ def load_config(
 ) -> dict:
     cfg = copy.deepcopy(DEFAULTS)
 
-    if project_file and project_file.exists():
-        cfg = _deep_merge(cfg, yaml.safe_load(project_file.read_text()) or {})
+    if project_file:
+        resolved = find_path(project_file)
+        if resolved.exists():
+            cfg = _deep_merge(cfg, yaml.safe_load(resolved.read_text()) or {})
 
     if template and template != "default":
-        tpath = Path("templates") / f"{template}.yaml"
+        tpath = find_path(Path("templates") / f"{template}.yaml")
         if not tpath.exists():
             raise FileNotFoundError(f"template not found: {tpath}")
         cfg = _deep_merge(cfg, yaml.safe_load(tpath.read_text()) or {})
 
     if overrides:
         cfg = _deep_merge(cfg, overrides)
+
+    # Pin the font directory to a real location now, while we still know where
+    # the project lives — captions silently fall back to a system font if this
+    # is left relative and the command runs from elsewhere.
+    fontsdir = cfg["captions"].get("fontsdir")
+    if fontsdir:
+        cfg["captions"]["fontsdir"] = str(find_path(fontsdir).resolve())
 
     return cfg
 
