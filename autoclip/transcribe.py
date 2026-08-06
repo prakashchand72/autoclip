@@ -39,19 +39,34 @@ def extract_audio(video: Path, out: Path) -> Path:
     return out
 
 
-def transcribe(audio: Path, model_size: str = "small", language: str | None = None) -> list[Segment]:
-    from faster_whisper import WhisperModel
+def transcribe(audio: Path, model_size: str = "small", language: str | None = None,
+               batched: bool = False, batch_size: int = 16) -> list[Segment]:
+    from faster_whisper import BatchedInferencePipeline, WhisperModel
 
     # ctranslate2 has no Metal backend, so this is CPU. int8 keeps it tolerable.
     model = WhisperModel(model_size, device="cpu", compute_type="int8")
 
-    raw, info = model.transcribe(
-        str(audio),
-        language=language,
-        word_timestamps=True,
-        vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 500},
-    )
+    # Batching is ~1.5x faster and looked like a clear win on a 5-minute slice
+    # (812 words vs 732). On full-length audio it loses badly: 1475 words vs
+    # 2158 on the same 15-minute file — roughly a third of the speech dropped.
+    # Off by default; the speedup isn't worth transcript holes that silently
+    # remove clip candidates. Benchmark on YOUR audio before turning it on.
+    if batched:
+        raw, info = BatchedInferencePipeline(model=model).transcribe(
+            str(audio),
+            language=language,
+            batch_size=batch_size,
+            word_timestamps=True,
+            vad_filter=True,
+        )
+    else:
+        raw, info = model.transcribe(
+            str(audio),
+            language=language,
+            word_timestamps=True,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 500},
+        )
     print(f"  detected language: {info.language} ({info.language_probability:.2f})")
 
     segments: list[Segment] = []
@@ -83,14 +98,19 @@ def flatten_words(segments: list[Segment]) -> list[Word]:
 
 
 def transcript_with_timestamps(segments: list[Segment], every: float = 15.0) -> str:
-    """Plain transcript with periodic [mm:ss] markers, for the clip-selection prompt."""
-    lines, next_mark = [], 0.0
-    for s in segments:
-        if s.start >= next_mark:
-            lines.append(f"\n[{int(s.start // 60):02d}:{int(s.start % 60):02d}]")
-            next_mark = s.start + every
-        lines.append(s.text)
-    return " ".join(lines).strip()
+    """Plain transcript with periodic [mm:ss] markers, for the clip-selection prompt.
+
+    Markers are placed off word timings rather than segment starts: batched
+    decoding emits a handful of very long segments, and anchoring to those would
+    leave minutes of transcript between timestamps for the model to guess within.
+    """
+    out, next_mark = [], 0.0
+    for w in flatten_words(segments):
+        if w.start >= next_mark:
+            out.append(f"\n[{int(w.start // 60):02d}:{int(w.start % 60):02d}]")
+            next_mark = w.start + every
+        out.append(w.text)
+    return " ".join(out).strip()
 
 
 if __name__ == "__main__":
