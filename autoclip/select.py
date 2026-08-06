@@ -101,6 +101,52 @@ def ask_claude(segments: list[Segment], count: int, min_d: int, max_d: int,
     ]
 
 
+def split_sequential(
+    segments: list[Segment],
+    duration: float,
+    target: float,
+    snap_window: float = 10.0,
+    min_tail: float = 6.0,
+) -> list[Clip]:
+    """Cut the whole timeline into back-to-back chunks of at most `target`.
+
+    No model involved — every second of the source ends up in exactly one clip.
+    Cuts still land on sentence ends where one is available within `snap_window`
+    of the target length, so chunks don't break mid-sentence; otherwise we cut
+    hard at the limit, because `target` is a ceiling the platform enforces.
+    """
+    words = flatten_words(segments)
+    _, ends = _boundaries(words)
+
+    clips: list[Clip] = []
+    start, index = 0.0, 1
+
+    while start < duration - 0.5:
+        remaining = duration - start
+        if remaining <= target:
+            cut = duration
+        else:
+            hard = start + target
+            earliest = start + max(min_tail, target - snap_window)
+            candidates = [e for e in ends if earliest <= e <= hard]
+            cut = max(candidates) if candidates else hard
+
+        clips.append(Clip(round(start, 3), round(cut, 3), f"Part {index}",
+                          0.0, "sequential split"))
+        start, index = cut, index + 1
+
+    # A sliver at the end is worse than one slightly long clip.
+    if len(clips) > 1 and clips[-1].duration < min_tail:
+        tail = clips.pop()
+        prev = clips[-1]
+        if tail.end - prev.start <= target * 1.25:
+            clips[-1] = Clip(prev.start, tail.end, prev.title, 0.0, prev.reason)
+        else:
+            clips.append(tail)
+
+    return clips
+
+
 def _boundaries(words: list[Word]) -> tuple[list[float], list[float]]:
     """Times where sentences start and end, from terminal punctuation."""
     starts, ends = [], []

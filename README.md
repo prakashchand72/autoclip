@@ -30,6 +30,29 @@ came from a different file, it's detected and redone rather than silently misuse
 `work/<video-name>/clips.json` is the seam between the phases — the editing surface.
 Re-rendering from it never calls Claude, so tweaking the look is free.
 
+### Two modes
+
+**Best moments** (default) — Claude reads the transcript and picks what's worth clipping:
+
+```bash
+autoclip run myvideo.mp4 -n 10 --max 55
+```
+
+Returns however many clips clear the quality bar, which may be fewer than `-n`.
+
+**Sequential split** — every second of the source, chopped into back-to-back chunks:
+
+```bash
+autoclip split myvideo.mp4 --length 55
+```
+
+No model involved, so it's fast and fully deterministic. Cuts land on sentence
+boundaries when one falls within 10s of the target length, otherwise they cut hard
+at the limit — `--length` is a ceiling, never exceeded. A final sliver shorter than
+6s is merged into the previous chunk rather than shipped as its own clip.
+
+Add `--no-render` to inspect the boundaries before committing to a render.
+
 ### Discovering options
 
 ```bash

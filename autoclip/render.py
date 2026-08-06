@@ -53,30 +53,45 @@ def build_filter(
     cfg: dict,
     ass_path: Path | None,
     has_watermark: bool,
+    precrop: str | None = None,
 ) -> str:
     bg = cfg["background"]
+    src = f"[0:v]{precrop}[src];" if precrop else ""
+    tag = "src" if precrop else "0:v"
     fit = _choose_fit(src_w, src_h, dst_w, dst_h, bg.get("fit", "auto"))
     parts: list[str] = []
+    if src:
+        parts.append(src.rstrip(";"))
 
     if fit == "cover":
         parts.append(
-            f"[0:v]scale={dst_w}:{dst_h}:force_original_aspect_ratio=increase,"
+            f"[{tag}]scale={dst_w}:{dst_h}:force_original_aspect_ratio=increase,"
             f"crop={dst_w}:{dst_h},setsar=1[base]"
         )
     elif bg["mode"] == "blur":
-        parts.append("[0:v]split=2[bgsrc][fgsrc]")
+        zoom = float(bg.get("zoom", 1.0))
+        parts.append(f"[{tag}]split=2[bgsrc][fgsrc]")
         parts.append(
             f"[bgsrc]scale={dst_w}:{dst_h}:force_original_aspect_ratio=increase,"
             f"crop={dst_w}:{dst_h},boxblur={bg['strength']}:2,setsar=1[bg]"
         )
-        parts.append(
-            f"[fgsrc]scale={dst_w}:{dst_h}:force_original_aspect_ratio=decrease[fg]"
-        )
+        if zoom > 1.001:
+            # Scale past the fit size and crop back — trades some of the frame
+            # edges for a subject that isn't a thin strip. The min() keeps the
+            # crop inside the scaled image when zoom exceeds what's needed.
+            parts.append(
+                f"[fgsrc]scale={int(dst_w * zoom)}:-2,"
+                f"crop=min(iw\\,{dst_w}):min(ih\\,{dst_h})[fg]"
+            )
+        else:
+            parts.append(
+                f"[fgsrc]scale={dst_w}:{dst_h}:force_original_aspect_ratio=decrease[fg]"
+            )
         parts.append("[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[base]")
     else:  # solid colour letterbox
         colour = bg.get("color", "#000000").lstrip("#")
         parts.append(
-            f"[0:v]scale={dst_w}:{dst_h}:force_original_aspect_ratio=decrease,"
+            f"[{tag}]scale={dst_w}:{dst_h}:force_original_aspect_ratio=decrease,"
             f"pad={dst_w}:{dst_h}:(ow-iw)/2:(oh-ih)/2:0x{colour},setsar=1[base]"
         )
 
@@ -116,6 +131,7 @@ def render_clip(
     src_size: tuple[int, int],
     ass_path: Path | None = None,
     layout: str | None = None,
+    precrop: str | None = None,
 ) -> Path:
     dst_w, dst_h = resolve_layout(layout or cfg["layout"])
     src_w, src_h = src_size
@@ -123,7 +139,7 @@ def render_clip(
     watermark = cfg["watermark"].get("path")
     has_wm = bool(watermark) and Path(watermark).exists()
 
-    filt = build_filter(src_w, src_h, dst_w, dst_h, cfg, ass_path, has_wm)
+    filt = build_filter(src_w, src_h, dst_w, dst_h, cfg, ass_path, has_wm, precrop)
 
     cmd = [FFMPEG, "-y", "-v", "error", "-stats",
            "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}", "-i", str(source.resolve())]

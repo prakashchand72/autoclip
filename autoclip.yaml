@@ -38,6 +38,7 @@ background:
   mode: blur            # blur | color | none
   fit: auto             # auto | cover (crop to fill) | contain (fit + fill)
   strength: 40
+  zoom: 1.0             # 1.0 = whole frame kept; 1.6-1.8 fills more, trims edges
   color: "#000000"
 
 output:

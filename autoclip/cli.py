@@ -10,7 +10,7 @@ from pathlib import Path
 
 import typer
 
-from . import captions, render, select, transcribe
+from . import captions, letterbox, render, select, transcribe
 from .config import FFPROBE, LAYOUTS, load_config, resolve_layout
 
 MAIN_HELP = """\
@@ -40,6 +40,14 @@ app = typer.Typer(
 )
 
 LAYOUT_HELP = f"{' | '.join(LAYOUTS)} | WxH. Comma-separate for several."
+
+
+def probe_duration(video: Path) -> float:
+    return float(subprocess.run(
+        [FFPROBE, "-v", "error", "-show_entries", "format=duration",
+         "-of", "csv=p=0", str(video)],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip())
 
 
 def probe_size(video: Path) -> tuple[int, int]:
@@ -98,6 +106,8 @@ def _nest(**kw) -> dict:
     if kw.get("wm_scale") is not None:    o["watermark"]["scale"] = kw["wm_scale"]
     if kw.get("fit") is not None:         o["background"]["fit"] = kw["fit"]
     if kw.get("blur") is not None:        o["background"]["strength"] = kw["blur"]
+    if kw.get("zoom") is not None:        o["background"]["zoom"] = kw["zoom"]
+    if kw.get("decrop") is not None:      o["background"]["crop_letterbox"] = kw["decrop"]
     if kw.get("crf") is not None:         o["output"]["crf"] = kw["crf"]
     if kw.get("encoder") is not None:     o["output"]["encoder"] = kw["encoder"]
     if kw.get("fps") is not None:         o["output"]["fps"] = kw["fps"]
@@ -156,6 +166,16 @@ def _render_core(video: Path, workdir: Path, out: Path, cfg: dict,
     words = transcribe.flatten_words(segs)
     src_size = probe_size(video)
 
+    precrop = None
+    if cfg["background"].get("crop_letterbox"):
+        typer.echo("checking for letterbox bars baked into the source ...")
+        found = letterbox.detect(video, probe_duration(video), *src_size)
+        if found:
+            precrop = found.as_filter()
+            typer.echo(f"  cropping bars -> {found.w}x{found.h}")
+        else:
+            typer.echo("  none found, using the full frame")
+
     if limit:
         clips = clips[:limit]
     if not clips:
@@ -178,7 +198,7 @@ def _render_core(video: Path, workdir: Path, out: Path, cfg: dict,
 
             typer.echo(f"  [{lay}] {i}/{len(clips)} {cl.duration:.0f}s  {cl.title[:45]}")
             render.render_clip(video, cl.start, cl.end, dest / f"{name}.mp4",
-                               cfg, src_size, ass_path, lay)
+                               cfg, src_size, ass_path, lay, precrop)
 
     typer.echo(f"\ndone -> {out}/")
 
@@ -221,6 +241,8 @@ def render_cmd(
     wm_scale: float = typer.Option(None, "--wm-scale", help="watermark width as fraction of frame, e.g. 0.12"),
     fit: str = typer.Option(None, "--fit", help="auto|cover (crop to fill)|contain (fit + blurred bars)"),
     blur: int = typer.Option(None, "--blur", help="background blur strength"),
+    zoom: float = typer.Option(None, "--zoom", help="1.0 = fit whole frame; 1.6-1.8 fills more, trims edges"),
+    decrop: bool = typer.Option(None, "--decrop/--no-decrop", help="detect and strip letterbox bars baked into the source"),
     captions_on: bool = typer.Option(True, "--captions/--no-captions", help="burn in captions"),
     font_size: int = typer.Option(None, "--font-size", help="caption size in px"),
     cap_pos: float = typer.Option(None, "--cap-pos", help="caption height, 0=top 1=bottom (default 0.72)"),
@@ -233,7 +255,7 @@ def render_cmd(
     """Render work/clips.json into finished videos."""
     cfg = load_config(config, template, _nest(
         layout=layout, watermark=watermark, wm_pos=wm_pos, wm_scale=wm_scale,
-        fit=fit, blur=blur, captions_on=captions_on, font_size=font_size,
+        fit=fit, blur=blur, zoom=zoom, decrop=decrop, captions_on=captions_on, font_size=font_size,
         cap_pos=cap_pos, words=words, crf=crf, encoder=encoder, fps=fps))
     workdir, out = _paths(video, workdir, out)
     layouts = [x.strip() for x in (layout or cfg["layout"]).split(",") if x.strip()]
@@ -255,6 +277,7 @@ def run(
     model: str = typer.Option(None, "--model", help="whisper: tiny|base|small|medium|large-v3"),
     watermark: Path = typer.Option(None, "--watermark", "-w", exists=True, help="PNG overlay"),
     fit: str = typer.Option(None, "--fit", help="auto|cover|contain"),
+    zoom: float = typer.Option(None, "--zoom", help="1.0 = fit whole frame; 1.6-1.8 fills more"),
     captions_on: bool = typer.Option(True, "--captions/--no-captions", help="burn in captions"),
     crf: int = typer.Option(None, "--crf", help="quality: lower=bigger, 23 default"),
     prompt: str = typer.Option(None, "--prompt", "-p", help="steer selection"),
@@ -263,9 +286,67 @@ def run(
     """analyze + render in one go."""
     cfg = load_config(config, template, _nest(
         layout=layout, count=count, min_d=min_d, max_d=max_d, min_score=min_score,
-        model=model, watermark=watermark, fit=fit, captions_on=captions_on, crf=crf))
+        model=model, watermark=watermark, fit=fit, zoom=zoom,
+        captions_on=captions_on, crf=crf))
     workdir, out = _paths(video, workdir, out)
     _analyze_core(video, workdir, cfg, prompt, reuse)
+    layouts = [x.strip() for x in (layout or cfg["layout"]).split(",") if x.strip()]
+    _render_core(video, workdir, out, cfg, layouts, None)
+
+
+@app.command()
+def split(
+    video: Path = typer.Argument(..., exists=True, help="the source video"),
+    length: float = typer.Option(55, "--length", "-L", help="max seconds per chunk"),
+    workdir: Path = typer.Option(None, "--work", help="scratch dir [default: work/<video-name>]"),
+    out: Path = typer.Option(None, "--out", "-o", help="output dir [default: clips/<video-name>]"),
+    config: Path = typer.Option("autoclip.yaml", "--config", "-c", help="config file"),
+    template: str = typer.Option(None, "--template", "-t", help="load templates/<name>.yaml"),
+    layout: str = typer.Option(None, "--layout", "-l", help=LAYOUT_HELP),
+    watermark: Path = typer.Option(None, "--watermark", "-w", exists=True, help="PNG overlay"),
+    zoom: float = typer.Option(None, "--zoom", help="1.0 = fit whole frame; 1.6-1.8 fills more"),
+    captions_on: bool = typer.Option(True, "--captions/--no-captions", help="burn in captions"),
+    crf: int = typer.Option(None, "--crf", help="quality: lower=bigger, 23 default"),
+    model: str = typer.Option(None, "--model", help="whisper model for captions/snapping"),
+    render_now: bool = typer.Option(True, "--render/--no-render", help="render, or just write clips.json"),
+    reuse: bool = typer.Option(True, "--reuse/--fresh", help="reuse an existing transcript"),
+):
+    """Cut the WHOLE video into back-to-back chunks. No AI selection."""
+    cfg = load_config(config, template, _nest(
+        layout=layout, watermark=watermark, captions_on=captions_on,
+        zoom=zoom, crf=crf, model=model))
+    workdir, out = _paths(video, workdir, out)
+    workdir.mkdir(parents=True, exist_ok=True)
+
+    tpath = workdir / "transcript.json"
+    stale = _transcript_is_stale(workdir, video)
+    if reuse and tpath.exists() and not stale:
+        typer.echo(f"reusing transcript {tpath}")
+        segs = transcribe.load(tpath)
+    else:
+        wav = workdir / "audio.wav"
+        if not wav.exists():
+            typer.echo("extracting audio ...")
+            transcribe.extract_audio(video, wav)
+        typer.echo(f"transcribing ({cfg['whisper']['model']}, CPU) ...")
+        segs = transcribe.transcribe(wav, cfg["whisper"]["model"],
+                                     cfg["whisper"]["language"])
+        transcribe.save(segs, tpath)
+        (workdir / "source.json").write_text(json.dumps(_fingerprint(video), indent=1))
+
+    duration = probe_duration(video)
+    clips = select.split_sequential(segs, duration, length)
+    select.save(clips, workdir / "clips.json")
+
+    covered = sum(c.duration for c in clips)
+    typer.echo(f"\n{len(clips)} chunks covering {covered/60:.1f} of {duration/60:.1f} min:")
+    for i, cl in enumerate(clips, 1):
+        typer.echo(f"  {i:2d}. [{cl.start:7.1f}->{cl.end:7.1f}] {cl.duration:5.1f}s")
+
+    if not render_now:
+        typer.echo(f"\n-> {workdir/'clips.json'}   (run 'autoclip render' when ready)")
+        return
+
     layouts = [x.strip() for x in (layout or cfg["layout"]).split(",") if x.strip()]
     _render_core(video, workdir, out, cfg, layouts, None)
 
@@ -337,6 +418,14 @@ EXAMPLES: dict[str, list[tuple[str, str]]] = {
          "autoclip render talk.mp4 --limit 1 --font-size 96 --cap-pos 0.8"),
         ("smaller files",
          "autoclip render talk.mp4 --crf 28"),
+    ],
+    "split": [
+        ("chop the whole video into chunks of at most 55s",
+         "autoclip split talk.mp4 --length 55"),
+        ("see the chunk boundaries without rendering",
+         "autoclip split talk.mp4 --length 55 --no-render"),
+        ("720p source — keep native resolution, don't upscale",
+         "autoclip split talk.mp4 --length 55 --layout 720x1280"),
     ],
     "batch": [
         ("every video in a folder, each with its own workdir",

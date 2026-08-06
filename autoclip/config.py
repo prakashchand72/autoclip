@@ -71,6 +71,8 @@ DEFAULTS: dict[str, Any] = {
     "background": {
         "mode": "blur",         # blur | color | none
         "strength": 40,
+        "zoom": 1.0,            # >1 scales the subject up and crops the edges
+        "crop_letterbox": False,  # detect + strip bars baked into the source
         "color": "#000000",
     },
     "output": {
